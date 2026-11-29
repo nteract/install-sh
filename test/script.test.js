@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -14,11 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import {
-  FAILURE_CACHE_CONTROL,
-  VERIFIED_CACHE_CONTROL,
-  createHandler,
-} from "../api/index.js";
+import { createHandler } from "../api/index.js";
 import { resolveVerifiedInstaller } from "../lib/release.js";
 import { failureScript, installerScript } from "../lib/script.js";
 import { TAG, fakeReleaseFetch, makeKey, minisign, sha256, sumsFor } from "./helpers.js";
@@ -29,6 +26,13 @@ const HASH = "499f135c64bf3659c2d85b44c71194665d8ba4efeceba06ead97abd31abad9e7";
 
 const fakeInstallerBody = (execLog) =>
   `#!/bin/sh\necho "fake installer $*" > "${execLog}"\n`;
+
+// Logs its argument count, each argument on its own line, then whatever it
+// can read from stdin to `${execLog}.stdin`.
+const argvInstallerBody = (execLog) =>
+  `#!/bin/sh\n{ echo "$#"; for arg in "$@"; do echo "$arg"; done; } > "${execLog}"\ncat > "${execLog}.stdin"\n`;
+
+const SHELLS = ["/bin/sh", "/bin/dash", "/usr/bin/dash", "/bin/bash"].filter(existsSync);
 
 function writeExecutable(path, body) {
   writeFileSync(path, body);
@@ -54,7 +58,10 @@ function sandbox(t, { downloader, servedInstaller, hasher = "auto", os = "Linux"
     downloadedLog: join(dir, "downloaded.log"),
     execLog: join(dir, "exec.log"),
     served: join(dir, "served-install-linux-release"),
+    tmpdir: join(dir, "tmp"),
   };
+  mkdirSync(paths.tmpdir);
+  paths.tmpEntries = () => readdirSync(paths.tmpdir);
   writeFileSync(paths.served, servedInstaller(paths.execLog));
 
   const linkCommand = (name) => {
@@ -90,13 +97,21 @@ function sandbox(t, { downloader, servedInstaller, hasher = "auto", os = "Linux"
   );
   symlinkSync(join(fakes, downloader), join(binDir, downloader));
 
-  paths.run = (script, args = []) => {
+  paths.binDir = binDir;
+  paths.env = { HOME: dir, PATH: binDir, TMPDIR: paths.tmpdir };
+  // Runs `sh install.sh args`, or with `stdin: true` pipes the script in
+  // as `sh -s -- args` does under `curl | sh -s --`.
+  paths.run = (script, args = [], { shell = "/bin/sh", stdin = false } = {}) => {
+    if (stdin) {
+      return spawnSync(shell, ["-s", "--", ...args], {
+        env: paths.env,
+        encoding: "utf8",
+        input: script,
+      });
+    }
     const scriptPath = join(dir, "install.sh");
     writeFileSync(scriptPath, script);
-    return spawnSync("/bin/sh", [scriptPath, ...args], {
-      env: { HOME: dir, PATH: binDir },
-      encoding: "utf8",
-    });
+    return spawnSync(shell, [scriptPath, ...args], { env: paths.env, encoding: "utf8" });
   };
   return paths;
 }
@@ -121,7 +136,9 @@ test("bootstrap pins the tag, the URL and the signed checksum", () => {
   assert.ok(script.includes(`expected_sha256="${HASH}"`));
   assert.ok(script.includes(`installer_url="${INSTALLER_URL}"`));
   assert.match(script, /sha256sum or shasum is required/);
-  assert.match(script, /exec "\$installer" "\$@"/);
+  assert.match(script, /"\$installer" "\$@" \|\| status=\$\?\n  exit "\$status"/);
+  assert.match(script, /\nmain "\$@"\n$/);
+  assert.match(script, /sha256_cmd < "\$installer"/);
 });
 
 test("bootstrap never reaches for main or minisign", () => {
@@ -164,24 +181,83 @@ test("generated scripts pass sh -n", (t) => {
 });
 
 test("end to end: a signed release resolves, downloads, verifies and runs", async (t) => {
-  // Server side: a fake release signed with a throwaway key.
-  const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody });
-  const installer = readFileSync(env.served);
-  const sums = sumsFor([["install-linux-release", installer], ["runt-linux-x64", "runt"]]);
-  const key = makeKey();
-  const { fetch } = fakeReleaseFetch({
-    assets: { SHA256SUMS: sums, "SHA256SUMS.minisig": minisign(sums, key) },
-  });
-  const release = await resolveVerifiedInstaller({ fetch, publicKey: key.publicKeyText });
-  assert.equal(release.sha256, sha256(installer));
+  for (const shell of SHELLS) {
+    // Server side: a fake release signed with a throwaway key.
+    const env = sandbox(t, { downloader: "curl", servedInstaller: argvInstallerBody });
+    const installer = readFileSync(env.served);
+    const sums = sumsFor([["install-linux-release", installer], ["runt-linux-x64", "runt"]]);
+    const key = makeKey();
+    const { fetch } = fakeReleaseFetch({
+      assets: { SHA256SUMS: sums, "SHA256SUMS.minisig": minisign(sums, key) },
+    });
+    const release = await resolveVerifiedInstaller({ fetch, publicKey: key.publicKeyText });
+    assert.equal(release.sha256, sha256(installer));
 
-  // Client side: the served script with fake curl serving the same bytes.
-  const result = env.run(installerScript(release), ["--headless", "two words"]);
+    // Client side: `curl … | sh -s -- …` with fake curl serving the same bytes.
+    const result = env.run(installerScript(release), ["--headless", "two words", ""], {
+      shell,
+      stdin: true,
+    });
 
-  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
-  assert.equal(readFileSync(env.downloadedLog, "utf8").trim(), INSTALLER_URL);
-  assert.equal(readFileSync(env.execLog, "utf8").trim(), "fake installer --headless two words");
-  assert.match(result.stderr, new RegExp(`Verified install-linux-release for ${TAG.replaceAll(".", "\\.")}`));
+    assert.equal(result.status, 0, `${shell}: ${result.stderr}\n${result.stdout}`);
+    assert.equal(readFileSync(env.downloadedLog, "utf8").trim(), INSTALLER_URL);
+    assert.deepEqual(readFileSync(env.execLog, "utf8").split("\n"), [
+      "3",
+      "--headless",
+      "two words",
+      "",
+      "",
+    ], shell);
+    // The installer reads the end of the pipe, not the rest of the script.
+    assert.equal(readFileSync(`${env.execLog}.stdin`, "utf8"), "", shell);
+    assert.match(result.stderr, new RegExp(`Verified install-linux-release for ${TAG.replaceAll(".", "\\.")}`));
+    assert.deepEqual(env.tmpEntries(), [], `${shell}: temp dir left behind`);
+  }
+});
+
+test("bootstrap passes the installer's exit status through and cleans up", (t) => {
+  for (const shell of SHELLS) {
+    const env = sandbox(t, {
+      downloader: "curl",
+      servedInstaller: (execLog) => `#!/bin/sh\necho ran > "${execLog}"\nexit 7\n`,
+    });
+    const script = installerScript({ tag: TAG, sha256: sha256(readFileSync(env.served)) });
+
+    const result = env.run(script, [], { shell, stdin: true });
+
+    assert.equal(result.status, 7, `${shell}: ${result.stderr}`);
+    assert.equal(readFileSync(env.execLog, "utf8").trim(), "ran");
+    assert.deepEqual(env.tmpEntries(), [], `${shell}: temp dir left behind`);
+  }
+});
+
+test("a signal after the checksum check stops the bootstrap before the installer runs", async (t) => {
+  for (const shell of SHELLS) {
+    const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody, hasher: null });
+    const hash = sha256(readFileSync(env.served));
+    const pidFile = join(env.dir, "shell.pid");
+    // A sha256sum that reports the right hash, after sending TERM to the
+    // bootstrap shell: the signal lands between the check and the run.
+    writeExecutable(
+      join(env.binDir, "sha256sum"),
+      `#!/bin/sh\nkill -TERM "$(cat "${pidFile}")"\ncat > /dev/null\necho "${hash}  -"\n`,
+    );
+    const scriptPath = join(env.dir, "install.sh");
+    writeFileSync(scriptPath, installerScript({ tag: TAG, sha256: hash }));
+
+    const child = spawn(shell, [scriptPath], { env: env.env });
+    writeFileSync(pidFile, String(child.pid));
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    const [code, signal] = await new Promise((resolve) => {
+      child.on("close", (...args) => resolve(args));
+    });
+
+    assert.equal(code, 143, `${shell}: code=${code} signal=${signal} ${stderr}`);
+    assert.doesNotMatch(stderr, /Verified/, shell);
+    assert.equal(existsSync(env.execLog), false, `${shell}: installer ran after TERM`);
+    assert.deepEqual(env.tmpEntries(), [], `${shell}: temp dir left behind`);
+  }
 });
 
 test("bootstrap refuses an installer that does not match the checksum", (t) => {
@@ -197,6 +273,7 @@ test("bootstrap refuses an installer that does not match the checksum", (t) => {
   assert.ok(result.stderr.includes(`expected sha256: ${HASH}`));
   assert.ok(result.stderr.includes(`actual sha256:   ${sha256(readFileSync(env.served))}`));
   assert.equal(existsSync(env.execLog), false, "tampered installer must not run");
+  assert.deepEqual(env.tmpEntries(), [], "temp dir left behind");
 });
 
 test("bootstrap can fetch with wget when curl is unavailable", (t) => {
@@ -271,7 +348,7 @@ test("handler serves the verified script with the normal cache", async () => {
 
   assert.equal(res.statusCode, 200);
   assert.equal(res.headers["content-type"], "text/x-shellscript; charset=utf-8");
-  assert.equal(res.headers["cache-control"], VERIFIED_CACHE_CONTROL);
+  assert.equal(res.headers["cache-control"], "public, max-age=300, s-maxage=300");
   assert.equal(res.headers["x-nteract-release"], TAG);
   assert.equal(res.body, installerScript({ tag: TAG, sha256: HASH }));
 });
@@ -286,7 +363,7 @@ test("handler fails closed with a short cache when verification fails", async (t
     await createHandler({ resolve })({}, res);
 
     assert.equal(res.statusCode, 200);
-    assert.equal(res.headers["cache-control"], FAILURE_CACHE_CONTROL);
+    assert.equal(res.headers["cache-control"], "public, max-age=0, s-maxage=30");
     assert.equal(res.headers["x-nteract-release"], undefined);
     assert.equal(res.body, failureScript());
   }
