@@ -176,7 +176,7 @@ function fakeResponse() {
 test("bootstrap pins the tag, the URL and the signed checksum", () => {
   const script = installerScript({ tag: TAG, sha256: HASH });
 
-  assert.match(script, /^#!\/bin\/sh\n(#.*\n)*\{\nset -eu\n/);
+  assert.match(script, /^#!\/bin\/sh\n\{\n(#.*\n)*set -eu\n/);
   assert.match(script, /Linux:x86_64\|Linux:amd64\|Darwin:arm64\|Darwin:x86_64/);
   assert.match(script, /curl --proto '=https' --tlsv1\.2 -fsSL/);
   assert.match(script, /wget -O "\$dest" "\$url"/);
@@ -285,7 +285,9 @@ test("TERM to the bootstrap while the installer runs reaches the installer", asy
     const env = sandbox(t, {
       downloader: "curl",
       servedInstaller: (execLog) =>
-        `#!/bin/sh\necho started > "${execLog}.started"\nsleep 5\necho finished > "${execLog}.finished"\n`,
+        // sleep's output goes nowhere, so the orphaned sleep can't hold the
+        // test's stderr pipe open after the installer is killed.
+        `#!/bin/sh\necho started > "${execLog}.started"\nsleep 5 >/dev/null 2>&1\necho finished > "${execLog}.finished"\n`,
     });
     const scriptPath = join(env.dir, "install.sh");
     writeFileSync(scriptPath, installerScript({ tag: TAG, sha256: sha256(readFileSync(env.served)) }));
@@ -329,34 +331,75 @@ test("a signal after the checksum check stops the bootstrap before the installer
   }
 });
 
+/**
+ * Prefixes of `script` a cut-off download could hand the shell: every line
+ * end, and every byte of the `head` lines after the shebang and the last
+ * `tail` lines. Prefixes
+ * that end inside the shebang line are returned apart: they are a lone
+ * comment, which runs nothing and exits 0, and no script shape can change
+ * that.
+ */
+function truncations(script, { head = 2, tail = 3 } = {}) {
+  const lineStarts = [0];
+  for (let i = 0; i < script.length; i += 1) {
+    if (script[i] === "\n") lineStarts.push(i + 1);
+  }
+  const shebangEnd = lineStarts[1];
+  const complete = script.trimEnd().length;
+  const cuts = new Set(lineStarts);
+  for (let i = shebangEnd; i < lineStarts[1 + head]; i += 1) cuts.add(i);
+  for (let i = lineStarts.at(-1 - tail); i < complete; i += 1) cuts.add(i);
+  const all = [...cuts].filter((cut) => cut < complete).sort((a, b) => a - b);
+  return {
+    insideShebang: all.filter((cut) => cut <= shebangEnd),
+    cuts: all.filter((cut) => cut > shebangEnd),
+  };
+}
+
 test("a truncated script runs nothing", (t) => {
   for (const shell of SHELLS) {
     const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody });
     const script = installerScript({ tag: TAG, sha256: sha256(readFileSync(env.served)) });
     const args = ["--channel", "nightly", "--tag", "v2.11.0-nightly.202611261702"];
-
-    // Cut points: every line end in the last 12 lines, and every byte of
-    // the last 3 lines, short of the complete last line.
-    const lineStarts = [];
-    for (let i = script.length - 1; lineStarts.length < 13; i -= 1) {
-      if (i === 0 || script[i - 1] === "\n") lineStarts.push(i);
-    }
-    const complete = script.trimEnd().length;
-    const cuts = new Set(lineStarts);
-    for (let i = lineStarts[2]; i < complete; i += 1) cuts.add(i);
+    const { insideShebang, cuts } = truncations(script);
 
     for (const cut of cuts) {
       const result = env.run(script.slice(0, cut), args, { shell, stdin: true });
-      const where = `${shell}, cut before ${JSON.stringify(script.slice(cut, cut + 12))}`;
+      const where = `${shell}, cut at ${cut} before ${JSON.stringify(script.slice(cut, cut + 12))}`;
       assert.notEqual(result.status, 0, where);
+      assert.doesNotMatch(result.stderr, /Verified/, where);
       assert.equal(existsSync(env.downloadedLog), false, `${where}: downloaded`);
       assert.equal(existsSync(env.execLog), false, `${where}: installer ran`);
+    }
+    // A cut inside the shebang line is a lone comment: exit 0, nothing run.
+    for (const cut of insideShebang) {
+      const result = env.run(script.slice(0, cut), args, { shell, stdin: true });
+      assert.equal(result.status, 0, `${shell}, cut at ${cut}`);
+      assert.equal(existsSync(env.downloadedLog), false, `${shell}, cut at ${cut}: downloaded`);
     }
 
     // The whole script still runs and passes the arguments through.
     const full = env.run(script, args, { shell, stdin: true });
     assert.equal(full.status, 0, `${shell}: ${full.stderr}`);
     assert.equal(readFileSync(env.execLog, "utf8").trim(), `fake installer ${args.join(" ")}`);
+  }
+});
+
+test("a truncated failure script never exits 0 after its message", (t) => {
+  const script = failureScript();
+  const lines = script.split("\n").length;
+  const { cuts } = truncations(script, { head: lines, tail: 0 });
+  for (const shell of SHELLS) {
+    const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody });
+    for (const cut of cuts) {
+      const result = env.run(script.slice(0, cut), [], { shell, stdin: true });
+      const where = `${shell}, cut at ${cut} before ${JSON.stringify(script.slice(cut, cut + 12))}`;
+      assert.notEqual(result.status, 0, where);
+      assert.doesNotMatch(result.stderr, /could not verify/, where);
+    }
+    const full = env.run(script, [], { shell, stdin: true });
+    assert.equal(full.status, 1, shell);
+    assert.match(full.stderr, /could not verify the latest nteract release/, shell);
   }
 });
 
