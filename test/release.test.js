@@ -182,6 +182,106 @@ test("latest redirect must name a stable tag on the nteract repo", async () => {
   await assert.rejects(resolveLatestStableTag({ fetch: notRedirect }), /expected a redirect/);
 });
 
+test("non-canonical base64 in a signature fails", () => {
+  const key = makeKey();
+  const lines = minisign(SUMS, key).split("\n");
+  // 74 signature bytes encode as 99 characters plus one "=".
+  assert.match(lines[1], /[^=]=$/);
+  assert.equal(verifyMinisign(SUMS, lines.join("\n"), key.publicKeyText), `nteract release ${TAG}`);
+
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const last = lines[1].at(-2);
+  const padBits = alphabet[alphabet.indexOf(last) ^ 1];
+  for (const [name, sigLine] of [
+    ["extra padding", `${lines[1]}=`],
+    ["missing padding", lines[1].slice(0, -1)],
+    ["non-zero pad bits", `${lines[1].slice(0, -2)}${padBits}=`],
+  ]) {
+    const variant = [lines[0], sigLine, ...lines.slice(2)].join("\n");
+    assert.throws(
+      () => verifyMinisign(SUMS, variant, key.publicKeyText),
+      /signature is not canonical base64/,
+      name,
+    );
+  }
+});
+
+test("CRLF line ends verify without changing the signed bytes", () => {
+  const key = makeKey();
+  const crlfSums = SUMS.replaceAll("\n", "\r\n");
+  const signature = minisign(crlfSums, key).replaceAll("\n", "\r\n");
+  assert.equal(
+    verifiedInstallerChecksum({ tag: TAG, sums: crlfSums, signature, publicKey: key.publicKeyText }),
+    sha256(INSTALLER),
+  );
+  // The bytes checked are the bytes signed: LF content fails a CRLF signature.
+  assert.throws(
+    () => verifiedInstallerChecksum({ tag: TAG, sums: SUMS, signature, publicKey: key.publicKeyText }),
+    /signature does not verify/,
+  );
+});
+
+test("latest lookup accepts only real redirect statuses", async () => {
+  for (const status of [301, 302, 303, 307, 308]) {
+    const { fetch } = fakeReleaseFetch({ assets: {}, latestStatus: status });
+    assert.equal(await resolveLatestStableTag({ fetch }), TAG, String(status));
+  }
+  for (const status of [200, 300, 304]) {
+    const { fetch } = fakeReleaseFetch({ assets: {}, latestStatus: status });
+    await assert.rejects(resolveLatestStableTag({ fetch }), /expected a redirect/, String(status));
+  }
+});
+
+test("redirect errors leave out the query string", async () => {
+  const { fetch } = fakeReleaseFetch({
+    assets: {},
+    latestLocation: "https://objects.example/nteract/SHA256SUMS?X-Amz-Signature=secret#frag",
+  });
+  await assert.rejects(resolveLatestStableTag({ fetch }), (err) => {
+    assert.match(err.message, /unexpected latest release redirect: https:\/\/objects\.example\/nteract\/SHA256SUMS$/);
+    return true;
+  });
+});
+
+test("an endless chunked SHA256SUMS stops at the size limit", async () => {
+  let cancelled = false;
+  let served = 0;
+  const endless = () => new Response(new ReadableStream({
+    pull(controller) {
+      served += 65536;
+      controller.enqueue(new Uint8Array(65536));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  }), { status: 200 });
+  const key = makeKey();
+  const { fetch } = fakeReleaseFetch({
+    assets: { SHA256SUMS: endless, "SHA256SUMS.minisig": minisign(SUMS, key) },
+  });
+
+  await assert.rejects(
+    resolveVerifiedInstaller({ fetch, publicKey: key.publicKeyText }),
+    /SHA256SUMS is larger than 1048576 bytes/,
+  );
+  assert.equal(cancelled, true);
+  assert.ok(served <= 1048576 + 2 * 65536, `read ${served} bytes`);
+});
+
+test("a declared Content-Length over the limit fails before reading", async () => {
+  // The body is empty, so only the Content-Length check can reject it.
+  const big = () => new Response("", { status: 200, headers: { "content-length": "5000" } });
+  const key = makeKey();
+  const { fetch } = fakeReleaseFetch({
+    assets: { SHA256SUMS: SUMS, "SHA256SUMS.minisig": big },
+  });
+
+  await assert.rejects(
+    resolveVerifiedInstaller({ fetch, publicKey: key.publicKeyText }),
+    /SHA256SUMS\.minisig is larger than 4096 bytes/,
+  );
+});
+
 test(
   "live: the latest stable release verifies against the pinned key",
   { skip: process.env.NTERACT_LIVE_TESTS !== "1" && "set NTERACT_LIVE_TESTS=1 to run" },

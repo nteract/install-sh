@@ -52,22 +52,24 @@ export function sumsFor(entries) {
 
 /**
  * A fetch that serves one fake release: the `releases/latest` redirect to
- * `tag`, plus the files in `assets`. Records every URL it is asked for.
+ * `tag`, plus the files in `assets` (a body, or a function returning a
+ * Response). Records every URL it is asked for.
  */
-export function fakeReleaseFetch({ tag = TAG, assets, latestLocation }) {
+export function fakeReleaseFetch({ tag = TAG, assets, latestLocation, latestStatus = 302 }) {
   const requests = [];
   const base = "https://github.com/nteract/nteract/releases";
   const fetch = async (url, init = {}) => {
     requests.push(`${init.method ?? "GET"} ${url}`);
     if (url === `${base}/latest/download/SHA256SUMS`) {
       return new Response(null, {
-        status: 302,
+        status: latestStatus,
         headers: { location: latestLocation ?? `${base}/download/${tag}/SHA256SUMS` },
       });
     }
     const prefix = `${base}/download/${tag}/`;
     if (url.startsWith(prefix) && Object.hasOwn(assets, url.slice(prefix.length))) {
-      return new Response(assets[url.slice(prefix.length)], { status: 200 });
+      const asset = assets[url.slice(prefix.length)];
+      return typeof asset === "function" ? asset() : new Response(asset, { status: 200 });
     }
     return new Response("Not Found", { status: 404 });
   };
