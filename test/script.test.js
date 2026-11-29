@@ -14,107 +14,286 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { installerScript } from "../lib/script.js";
+import {
+  FAILURE_CACHE_CONTROL,
+  VERIFIED_CACHE_CONTROL,
+  createHandler,
+} from "../api/index.js";
+import { resolveVerifiedInstaller } from "../lib/release.js";
+import { failureScript, installerScript } from "../lib/script.js";
+import { TAG, fakeReleaseFetch, makeKey, minisign, sha256, sumsFor } from "./helpers.js";
 
-test("bootstrap downloads the release installer and forwards args", () => {
-  const script = installerScript("https://example.test/install-linux-release");
+const INSTALLER_URL =
+  `https://github.com/nteract/nteract/releases/download/${TAG}/install-linux-release`;
+const HASH = "499f135c64bf3659c2d85b44c71194665d8ba4efeceba06ead97abd31abad9e7";
 
-  assert.match(script, /^#!\/bin\/sh/);
-  assert.match(script, /set -eu/);
-  assert.match(script, /Linux:x86_64\|Linux:amd64/);
-  assert.match(script, /Darwin:arm64\|Darwin:x86_64/);
-  assert.match(script, /curl --proto '=https' --tlsv1\.2 -fsSL/);
-  assert.match(script, /wget -O "\$dest" "\$url"/);
-  assert.match(script, /curl or wget is required to install nteract/);
-  assert.doesNotMatch(script, /curl is required to install nteract/);
-  assert.match(script, /https:\/\/example\.test\/install-linux-release/);
-  assert.match(script, /exec "\$tmp\/install-linux-release" "\$@"/);
-});
+const fakeInstallerBody = (execLog) =>
+  `#!/bin/sh\necho "fake installer $*" > "${execLog}"\n`;
 
-test("bootstrap can fetch with wget when curl is unavailable", (t) => {
+function writeExecutable(path, body) {
+  writeFileSync(path, body);
+  chmodSync(path, 0o755);
+}
+
+/**
+ * A sandbox with a PATH of only the commands the bootstrap needs, a fake
+ * uname, and a fake `curl` or `wget` that serves `servedInstaller` for any
+ * URL and logs the URL it was asked for.
+ */
+function sandbox(t, { downloader, servedInstaller, hasher = "auto", os = "Linux", arch = "x86_64" }) {
   const dir = mkdtempSync(join(tmpdir(), "nteract-install-sh-"));
   t.after(() => rmSync(dir, { force: true, recursive: true }));
 
   const binDir = join(dir, "bin");
-  const scriptPath = join(dir, "install.sh");
-  const downloadedLog = join(dir, "downloaded.log");
-  const execLog = join(dir, "exec.log");
-  const fakeInstaller = join(dir, "fake-install-linux-release");
-
+  const fakes = join(dir, "fakes");
   mkdirSync(binDir);
+  mkdirSync(fakes);
+
+  const paths = {
+    dir,
+    downloadedLog: join(dir, "downloaded.log"),
+    execLog: join(dir, "exec.log"),
+    served: join(dir, "served-install-linux-release"),
+  };
+  writeFileSync(paths.served, servedInstaller(paths.execLog));
 
   const linkCommand = (name) => {
-    for (const candidate of [`/bin/${name}`, `/usr/bin/${name}`]) {
+    for (const candidate of [`/bin/${name}`, `/usr/bin/${name}`, `/sbin/${name}`]) {
       if (existsSync(candidate)) {
         symlinkSync(candidate, join(binDir, name));
-        return;
+        return true;
       }
     }
-    throw new Error(`missing test command: ${name}`);
+    return false;
   };
-
-  writeFileSync(scriptPath, installerScript("https://example.test/install-linux-release"));
-  chmodSync(scriptPath, 0o755);
-
-  writeFileSync(
-    fakeInstaller,
-    `#!/bin/sh\necho "fake installer $*" > "${execLog}"\n`,
-  );
-  chmodSync(fakeInstaller, 0o755);
-
-  writeFileSync(
-    join(dir, "uname"),
-    `#!/bin/sh\ncase "\${1:-}" in\n  -s) echo Linux ;;\n  -m) echo x86_64 ;;\n  *) echo Linux ;;\nesac\n`,
-  );
-  chmodSync(join(dir, "uname"), 0o755);
-
-  writeFileSync(
-    join(dir, "wget"),
-    `#!/bin/sh\nset -eu\nout=""\nurl=""\nwhile [ "$#" -gt 0 ]; do\n  case "$1" in\n    -O) out="$2"; shift 2 ;;\n    *) url="$1"; shift ;;\n  esac\ndone\necho "$url" >> "${downloadedLog}"\ncat "${fakeInstaller}" > "$out"\n`,
-  );
-  chmodSync(join(dir, "wget"), 0o755);
-
   for (const command of ["chmod", "cat", "mktemp", "rm"]) {
-    linkCommand(command);
+    assert.ok(linkCommand(command), `missing test command: ${command}`);
   }
-  symlinkSync(join(dir, "uname"), join(binDir, "uname"));
-  symlinkSync(join(dir, "wget"), join(binDir, "wget"));
 
-  const result = spawnSync("/bin/sh", [scriptPath, "--headless"], {
-    env: { HOME: dir, PATH: binDir },
-    encoding: "utf8",
+  const hashers = hasher === "auto" ? ["sha256sum", "shasum"] : hasher ? [hasher] : [];
+  if (hashers.length > 0) {
+    assert.ok(hashers.some(linkCommand), `missing test command: ${hashers.join(" or ")}`);
+  }
+
+  writeExecutable(
+    join(fakes, "uname"),
+    `#!/bin/sh\ncase "\${1:-}" in\n  -s) echo ${os} ;;\n  -m) echo ${arch} ;;\n  *) echo ${os} ;;\nesac\n`,
+  );
+  symlinkSync(join(fakes, "uname"), join(binDir, "uname"));
+
+  // Both fakes take the URL as the last non-option argument and the output
+  // path after -o (curl) or -O (wget).
+  const outFlag = downloader === "curl" ? "-o" : "-O";
+  writeExecutable(
+    join(fakes, downloader),
+    `#!/bin/sh\nset -eu\nout=""\nurl=""\nwhile [ "$#" -gt 0 ]; do\n  case "$1" in\n    ${outFlag}) out="$2"; shift 2 ;;\n    -*) shift ;;\n    *) url="$1"; shift ;;\n  esac\ndone\necho "$url" >> "${paths.downloadedLog}"\ncat "${paths.served}" > "$out"\n`,
+  );
+  symlinkSync(join(fakes, downloader), join(binDir, downloader));
+
+  paths.run = (script, args = []) => {
+    const scriptPath = join(dir, "install.sh");
+    writeFileSync(scriptPath, script);
+    return spawnSync("/bin/sh", [scriptPath, ...args], {
+      env: { HOME: dir, PATH: binDir },
+      encoding: "utf8",
+    });
+  };
+  return paths;
+}
+
+function fakeResponse() {
+  const res = { headers: {}, statusCode: undefined, body: undefined };
+  res.setHeader = (k, v) => { res.headers[k.toLowerCase()] = v; };
+  res.status = (code) => { res.statusCode = code; return res; };
+  res.send = (body) => { res.body = body; return res; };
+  return res;
+}
+
+test("bootstrap pins the tag, the URL and the signed checksum", () => {
+  const script = installerScript({ tag: TAG, sha256: HASH });
+
+  assert.match(script, /^#!\/bin\/sh\nset -eu\n/);
+  assert.match(script, /Linux:x86_64\|Linux:amd64\|Darwin:arm64\|Darwin:x86_64/);
+  assert.match(script, /curl --proto '=https' --tlsv1\.2 -fsSL/);
+  assert.match(script, /wget -O "\$dest" "\$url"/);
+  assert.match(script, /curl or wget is required to install nteract/);
+  assert.ok(script.includes(`tag="${TAG}"`));
+  assert.ok(script.includes(`expected_sha256="${HASH}"`));
+  assert.ok(script.includes(`installer_url="${INSTALLER_URL}"`));
+  assert.match(script, /sha256sum or shasum is required/);
+  assert.match(script, /exec "\$installer" "\$@"/);
+});
+
+test("bootstrap never reaches for main or minisign", () => {
+  const script = installerScript({ tag: TAG, sha256: HASH });
+
+  assert.doesNotMatch(script, /raw\.githubusercontent\.com/);
+  assert.doesNotMatch(script, /\/main\//);
+  assert.doesNotMatch(script, /minisign/);
+});
+
+test("installerScript refuses values that are not a stable tag and a sha256", () => {
+  for (const tag of [
+    undefined,
+    "",
+    "v2.11.0-nightly.202611261702",
+    "v2.11.0-stable.2026112617",
+    `${TAG}"; rm -rf ~; echo "`,
+    `${TAG}\n`,
+    "$(id)",
+  ]) {
+    assert.throws(() => installerScript({ tag, sha256: HASH }), TypeError, String(tag));
+  }
+  for (const sha256 of [undefined, "", HASH.toUpperCase(), HASH.slice(1), `${HASH}0`, `${HASH.slice(0, 63)}"`]) {
+    assert.throws(() => installerScript({ tag: TAG, sha256 }), TypeError, String(sha256));
+  }
+});
+
+test("generated scripts pass sh -n", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "nteract-install-sh-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  for (const [name, script] of [
+    ["verified.sh", installerScript({ tag: TAG, sha256: HASH })],
+    ["failure.sh", failureScript()],
+  ]) {
+    const path = join(dir, name);
+    writeFileSync(path, script);
+    const result = spawnSync("/bin/sh", ["-n", path], { encoding: "utf8" });
+    assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+  }
+});
+
+test("end to end: a signed release resolves, downloads, verifies and runs", async (t) => {
+  // Server side: a fake release signed with a throwaway key.
+  const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody });
+  const installer = readFileSync(env.served);
+  const sums = sumsFor([["install-linux-release", installer], ["runt-linux-x64", "runt"]]);
+  const key = makeKey();
+  const { fetch } = fakeReleaseFetch({
+    assets: { SHA256SUMS: sums, "SHA256SUMS.minisig": minisign(sums, key) },
   });
+  const release = await resolveVerifiedInstaller({ fetch, publicKey: key.publicKeyText });
+  assert.equal(release.sha256, sha256(installer));
+
+  // Client side: the served script with fake curl serving the same bytes.
+  const result = env.run(installerScript(release), ["--headless", "two words"]);
 
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
-  assert.equal(
-    readFileSync(downloadedLog, "utf8").trim(),
-    "https://example.test/install-linux-release",
-  );
-  assert.equal(readFileSync(execLog, "utf8").trim(), "fake installer --headless");
+  assert.equal(readFileSync(env.downloadedLog, "utf8").trim(), INSTALLER_URL);
+  assert.equal(readFileSync(env.execLog, "utf8").trim(), "fake installer --headless two words");
+  assert.match(result.stderr, new RegExp(`Verified install-linux-release for ${TAG.replaceAll(".", "\\.")}`));
 });
 
-test("darwin falls back to main's script when the release copy predates macOS support", () => {
-  const script = installerScript("https://example.test/install-linux-release");
+test("bootstrap refuses an installer that does not match the checksum", (t) => {
+  const env = sandbox(t, {
+    downloader: "curl",
+    servedInstaller: (execLog) => `#!/bin/sh\necho "tampered $*" > "${execLog}"\n`,
+  });
 
-  // The bridge probes the downloaded script for the Darwin gate and re-fetches
-  // from main when absent, so sh.nteract.io works on macOS before the first
-  // release that ships the darwin-aware installer.
-  assert.match(script, /grep -q "Darwin:arm64" "\$tmp\/install-linux-release"/);
-  assert.match(
-    script,
-    /https:\/\/raw\.githubusercontent\.com\/nteract\/nteract\/main\/scripts\/install-linux-release/,
-  );
+  const result = env.run(installerScript({ tag: TAG, sha256: HASH }), ["--headless"]);
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /does not match its signed checksum\. Not running it\./);
+  assert.ok(result.stderr.includes(`expected sha256: ${HASH}`));
+  assert.ok(result.stderr.includes(`actual sha256:   ${sha256(readFileSync(env.served))}`));
+  assert.equal(existsSync(env.execLog), false, "tampered installer must not run");
 });
 
-test("unsupported platforms get guidance, not a bare failure", () => {
-  const script = installerScript("https://example.test/install-linux-release");
+test("bootstrap can fetch with wget when curl is unavailable", (t) => {
+  const env = sandbox(t, { downloader: "wget", servedInstaller: fakeInstallerBody });
+  const script = installerScript({ tag: TAG, sha256: sha256(readFileSync(env.served)) });
 
+  const result = env.run(script, ["--headless"]);
+
+  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+  assert.equal(readFileSync(env.downloadedLog, "utf8").trim(), INSTALLER_URL);
+  assert.equal(readFileSync(env.execLog, "utf8").trim(), "fake installer --headless");
+});
+
+test("bootstrap verifies with whichever of sha256sum and shasum exists", (t) => {
+  for (const hasher of ["sha256sum", "shasum"]) {
+    if (![`/bin/${hasher}`, `/usr/bin/${hasher}`, `/sbin/${hasher}`].some(existsSync)) {
+      t.diagnostic(`${hasher} not installed; skipped`);
+      continue;
+    }
+    const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody, hasher });
+    const script = installerScript({ tag: TAG, sha256: sha256(readFileSync(env.served)) });
+    const result = env.run(script);
+    assert.equal(result.status, 0, `${hasher}: ${result.stderr}`);
+    assert.equal(readFileSync(env.execLog, "utf8").trim(), "fake installer");
+  }
+});
+
+test("bootstrap stops before downloading when no sha256 tool exists", (t) => {
+  const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody, hasher: null });
+
+  const result = env.run(installerScript({ tag: TAG, sha256: HASH }));
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /sha256sum or shasum is required/);
+  assert.equal(existsSync(env.downloadedLog), false);
+});
+
+test("unsupported platforms get guidance, not a bare failure", (t) => {
+  const script = installerScript({ tag: TAG, sha256: HASH });
   assert.match(script, /Linux x64 and macOS \(Apple silicon, Intel\)/);
   assert.match(script, /github\.com\/nteract\/nteract\/releases/);
+
+  const env = sandbox(t, {
+    downloader: "curl",
+    servedInstaller: fakeInstallerBody,
+    os: "Linux",
+    arch: "aarch64",
+  });
+  const result = env.run(script);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /supports Linux x64 and macOS/);
+  assert.equal(existsSync(env.downloadedLog), false);
+});
+
+test("failure script installs nothing and exits non-zero", (t) => {
+  const script = failureScript();
+  assert.doesNotMatch(script, /curl|wget|exec /);
+
+  const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody });
+  const result = env.run(script);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /could not verify the latest nteract release/);
+  assert.match(result.stderr, /https:\/\/github\.com\/nteract\/nteract\/releases/);
+  assert.equal(existsSync(env.downloadedLog), false);
+});
+
+test("handler serves the verified script with the normal cache", async () => {
+  const handler = createHandler({ resolve: async () => ({ tag: TAG, sha256: HASH }) });
+  const res = fakeResponse();
+
+  await handler({}, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers["content-type"], "text/x-shellscript; charset=utf-8");
+  assert.equal(res.headers["cache-control"], VERIFIED_CACHE_CONTROL);
+  assert.equal(res.headers["x-nteract-release"], TAG);
+  assert.equal(res.body, installerScript({ tag: TAG, sha256: HASH }));
+});
+
+test("handler fails closed with a short cache when verification fails", async (t) => {
+  t.mock.method(console, "error", () => {});
+  for (const resolve of [
+    async () => { throw new Error("signature does not verify"); },
+    async () => ({ tag: `${TAG}; id`, sha256: HASH }),
+  ]) {
+    const res = fakeResponse();
+    await createHandler({ resolve })({}, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers["cache-control"], FAILURE_CACHE_CONTROL);
+    assert.equal(res.headers["x-nteract-release"], undefined);
+    assert.equal(res.body, failureScript());
+  }
 });
 
 test("bootstrap does not install agent integrations", () => {
-  const script = installerScript();
+  const script = installerScript({ tag: TAG, sha256: HASH });
 
   assert.doesNotMatch(script, /npm:@nteract\/pi/);
   assert.doesNotMatch(script, /\bpi install\b/);
