@@ -73,9 +73,17 @@ function sandbox(t, { downloader, servedInstaller, hasher = "auto", os = "Linux"
     }
     return false;
   };
-  for (const command of ["chmod", "cat", "mktemp", "rm"]) {
+  for (const command of ["chmod", "cat", "rm"]) {
     assert.ok(linkCommand(command), `missing test command: ${command}`);
   }
+  // macOS mktemp -d ignores TMPDIR, so make the temp dir somewhere the test
+  // can check for leftovers.
+  const realMktemp = ["/bin/mktemp", "/usr/bin/mktemp"].find(existsSync);
+  assert.ok(realMktemp, "missing test command: mktemp");
+  writeExecutable(
+    join(binDir, "mktemp"),
+    `#!/bin/sh\nexec ${realMktemp} -d "${paths.tmpdir}/nteract.XXXXXX"\n`,
+  );
 
   const hashers = hasher === "auto" ? ["sha256sum", "shasum"] : hasher ? [hasher] : [];
   if (hashers.length > 0) {
@@ -231,7 +239,7 @@ test("bootstrap passes the installer's exit status through and cleans up", (t) =
   }
 });
 
-test("a signal after the checksum check stops the bootstrap before the installer runs", async (t) => {
+test("a signal after the checksum check stops the bootstrap before the installer runs", { timeout: 30000 }, async (t) => {
   for (const shell of SHELLS) {
     const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody, hasher: null });
     const hash = sha256(readFileSync(env.served));
@@ -245,7 +253,10 @@ test("a signal after the checksum check stops the bootstrap before the installer
     const scriptPath = join(env.dir, "install.sh");
     writeFileSync(scriptPath, installerScript({ tag: TAG, sha256: hash }));
 
-    const child = spawn(shell, [scriptPath], { env: env.env });
+    const child = spawn(shell, [scriptPath], {
+      env: env.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     writeFileSync(pidFile, String(child.pid));
     let stderr = "";
     child.stderr.on("data", (chunk) => { stderr += chunk; });
