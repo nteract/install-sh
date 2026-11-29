@@ -22,6 +22,12 @@ The served script embeds the tag and that sha256. It downloads
 `install-linux-release` from the tag, hashes it with `sha256sum` or
 `shasum -a 256`, and runs it only on a match.
 
+The script is one brace group, so a download cut short is a syntax error,
+not a partial run. It `exec`s the installer, so signals and the exit status
+are the installer's own. Traps don't survive `exec`, so the small temp dir
+holding the installer stays in the temp folder after a run. Every failure
+before that point removes it.
+
 If any step fails, the endpoint serves a script that prints an error and
 exits 1. It never falls back to an unverified installer or to `main`.
 

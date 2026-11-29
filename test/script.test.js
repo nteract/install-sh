@@ -73,7 +73,7 @@ function sandbox(t, { downloader, servedInstaller, hasher = "auto", os = "Linux"
     }
     return false;
   };
-  for (const command of ["chmod", "cat", "rm"]) {
+  for (const command of ["chmod", "cat", "rm", "sleep"]) {
     assert.ok(linkCommand(command), `missing test command: ${command}`);
   }
   // macOS mktemp -d ignores TMPDIR, so make the temp dir somewhere the test
@@ -124,6 +124,47 @@ function sandbox(t, { downloader, servedInstaller, hasher = "auto", os = "Linux"
   return paths;
 }
 
+/**
+ * Spawn `shell args` in its own process group, call `whileRunning(child)`,
+ * then wait up to `timeoutMs` for it to close. The group is killed on the
+ * way out, so a hung run or an orphaned child can't outlive the test.
+ */
+async function runInGroup(shell, args, env, { whileRunning, timeoutMs = 20000 } = {}) {
+  const child = spawn(shell, args, {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const closed = new Promise((resolve) => {
+    child.on("close", (code, signal) => resolve({ code, signal }));
+  });
+  let timer;
+  try {
+    await whileRunning?.(child);
+    const timedOut = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+    });
+    return { ...(await Promise.race([closed, timedOut])), stderr };
+  } finally {
+    clearTimeout(timer);
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // The group is already gone.
+    }
+  }
+}
+
+async function waitForFile(path, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 function fakeResponse() {
   const res = { headers: {}, statusCode: undefined, body: undefined };
   res.setHeader = (k, v) => { res.headers[k.toLowerCase()] = v; };
@@ -135,7 +176,7 @@ function fakeResponse() {
 test("bootstrap pins the tag, the URL and the signed checksum", () => {
   const script = installerScript({ tag: TAG, sha256: HASH });
 
-  assert.match(script, /^#!\/bin\/sh\nset -eu\n/);
+  assert.match(script, /^#!\/bin\/sh\n(#.*\n)*\{\nset -eu\n/);
   assert.match(script, /Linux:x86_64\|Linux:amd64\|Darwin:arm64\|Darwin:x86_64/);
   assert.match(script, /curl --proto '=https' --tlsv1\.2 -fsSL/);
   assert.match(script, /wget -O "\$dest" "\$url"/);
@@ -144,8 +185,8 @@ test("bootstrap pins the tag, the URL and the signed checksum", () => {
   assert.ok(script.includes(`expected_sha256="${HASH}"`));
   assert.ok(script.includes(`installer_url="${INSTALLER_URL}"`));
   assert.match(script, /sha256sum or shasum is required/);
-  assert.match(script, /"\$installer" "\$@" \|\| status=\$\?\n  exit "\$status"/);
-  assert.match(script, /\nmain "\$@"\n$/);
+  assert.match(script, /\n  exec "\$installer" "\$@"\n\}\n/);
+  assert.match(script, /\nmain "\$@"\nexit \$\?\n\}\n$/);
   assert.match(script, /sha256_cmd < "\$installer"/);
 });
 
@@ -219,11 +260,10 @@ test("end to end: a signed release resolves, downloads, verifies and runs", asyn
     // The installer reads the end of the pipe, not the rest of the script.
     assert.equal(readFileSync(`${env.execLog}.stdin`, "utf8"), "", shell);
     assert.match(result.stderr, new RegExp(`Verified install-linux-release for ${TAG.replaceAll(".", "\\.")}`));
-    assert.deepEqual(env.tmpEntries(), [], `${shell}: temp dir left behind`);
   }
 });
 
-test("bootstrap passes the installer's exit status through and cleans up", (t) => {
+test("bootstrap execs the installer: its exit status is the script's", (t) => {
   for (const shell of SHELLS) {
     const env = sandbox(t, {
       downloader: "curl",
@@ -235,11 +275,36 @@ test("bootstrap passes the installer's exit status through and cleans up", (t) =
 
     assert.equal(result.status, 7, `${shell}: ${result.stderr}`);
     assert.equal(readFileSync(env.execLog, "utf8").trim(), "ran");
-    assert.deepEqual(env.tmpEntries(), [], `${shell}: temp dir left behind`);
+    // Traps do not survive exec, so the installer's temp dir stays behind.
+    assert.equal(env.tmpEntries().length, 1, shell);
   }
 });
 
-test("a signal after the checksum check stops the bootstrap before the installer runs", { timeout: 30000 }, async (t) => {
+test("TERM to the bootstrap while the installer runs reaches the installer", async (t) => {
+  for (const shell of SHELLS) {
+    const env = sandbox(t, {
+      downloader: "curl",
+      servedInstaller: (execLog) =>
+        `#!/bin/sh\necho started > "${execLog}.started"\nsleep 5\necho finished > "${execLog}.finished"\n`,
+    });
+    const scriptPath = join(env.dir, "install.sh");
+    writeFileSync(scriptPath, installerScript({ tag: TAG, sha256: sha256(readFileSync(env.served)) }));
+
+    const result = await runInGroup(shell, [scriptPath], env.env, {
+      whileRunning: async (child) => {
+        await waitForFile(`${env.execLog}.started`);
+        // The PID a supervisor knows: the one it started.
+        process.kill(child.pid, "SIGTERM");
+      },
+    });
+
+    assert.equal(result.timedOut, undefined, `${shell}: timed out`);
+    assert.equal(result.signal, "SIGTERM", `${shell}: code=${result.code} ${result.stderr}`);
+    assert.equal(existsSync(`${env.execLog}.finished`), false, `${shell}: installer kept running`);
+  }
+});
+
+test("a signal after the checksum check stops the bootstrap before the installer runs", async (t) => {
   for (const shell of SHELLS) {
     const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody, hasher: null });
     const hash = sha256(readFileSync(env.served));
@@ -253,21 +318,45 @@ test("a signal after the checksum check stops the bootstrap before the installer
     const scriptPath = join(env.dir, "install.sh");
     writeFileSync(scriptPath, installerScript({ tag: TAG, sha256: hash }));
 
-    const child = spawn(shell, [scriptPath], {
-      env: env.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    writeFileSync(pidFile, String(child.pid));
-    let stderr = "";
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    const [code, signal] = await new Promise((resolve) => {
-      child.on("close", (...args) => resolve(args));
+    const result = await runInGroup(shell, [scriptPath], env.env, {
+      whileRunning: (child) => writeFileSync(pidFile, String(child.pid)),
     });
 
-    assert.equal(code, 143, `${shell}: code=${code} signal=${signal} ${stderr}`);
-    assert.doesNotMatch(stderr, /Verified/, shell);
+    assert.equal(result.code, 143, `${shell}: ${JSON.stringify(result)}`);
+    assert.doesNotMatch(result.stderr, /Verified/, shell);
     assert.equal(existsSync(env.execLog), false, `${shell}: installer ran after TERM`);
     assert.deepEqual(env.tmpEntries(), [], `${shell}: temp dir left behind`);
+  }
+});
+
+test("a truncated script runs nothing", (t) => {
+  for (const shell of SHELLS) {
+    const env = sandbox(t, { downloader: "curl", servedInstaller: fakeInstallerBody });
+    const script = installerScript({ tag: TAG, sha256: sha256(readFileSync(env.served)) });
+    const args = ["--channel", "nightly", "--tag", "v2.11.0-nightly.202611261702"];
+
+    // Cut points: every line end in the last 12 lines, and every byte of
+    // the last 3 lines, short of the complete last line.
+    const lineStarts = [];
+    for (let i = script.length - 1; lineStarts.length < 13; i -= 1) {
+      if (i === 0 || script[i - 1] === "\n") lineStarts.push(i);
+    }
+    const complete = script.trimEnd().length;
+    const cuts = new Set(lineStarts);
+    for (let i = lineStarts[2]; i < complete; i += 1) cuts.add(i);
+
+    for (const cut of cuts) {
+      const result = env.run(script.slice(0, cut), args, { shell, stdin: true });
+      const where = `${shell}, cut before ${JSON.stringify(script.slice(cut, cut + 12))}`;
+      assert.notEqual(result.status, 0, where);
+      assert.equal(existsSync(env.downloadedLog), false, `${where}: downloaded`);
+      assert.equal(existsSync(env.execLog), false, `${where}: installer ran`);
+    }
+
+    // The whole script still runs and passes the arguments through.
+    const full = env.run(script, args, { shell, stdin: true });
+    assert.equal(full.status, 0, `${shell}: ${full.stderr}`);
+    assert.equal(readFileSync(env.execLog, "utf8").trim(), `fake installer ${args.join(" ")}`);
   }
 });
 
