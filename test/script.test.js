@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { createHandler } from "../api/index.js";
-import { resolveVerifiedInstaller } from "../lib/release.js";
+import { ReleaseError, resolveVerifiedInstaller } from "../lib/release.js";
 import { failureScript, installerScript } from "../lib/script.js";
 import { TAG, fakeReleaseFetch, makeKey, minisign, sha256, sumsFor } from "./helpers.js";
 
@@ -451,6 +451,30 @@ test("handler serves the verified script with the normal cache", async () => {
   assert.equal(res.headers["cache-control"], "public, max-age=300, s-maxage=300");
   assert.equal(res.headers["x-nteract-release"], TAG);
   assert.equal(res.body, installerScript({ tag: TAG, sha256: HASH }));
+});
+
+test("handler logs a built message, never the raw error", async (t) => {
+  const logged = [];
+  t.mock.method(console, "error", (...args) => logged.push(args));
+  const invalidUrl = new TypeError("Invalid URL: http://[secret");
+  invalidUrl.code = "ERR_INVALID_URL";
+  invalidUrl.input = "http://[secret";
+  const fetchFailed = new TypeError("fetch failed", {
+    cause: Object.assign(new Error("connect ECONNREFUSED secret"), { code: "ECONNREFUSED" }),
+  });
+
+  for (const [error, expected] of [
+    [invalidUrl, "TypeError (ERR_INVALID_URL)"],
+    [fetchFailed, "TypeError (ECONNREFUSED)"],
+    [new ReleaseError("SHA256SUMS has 0 lines for install-linux-release, expected 1"),
+      "ReleaseError: SHA256SUMS has 0 lines for install-linux-release, expected 1"],
+    ["a string", "Error"],
+  ]) {
+    await createHandler({ resolve: async () => { throw error; } })({}, fakeResponse());
+    const line = logged.at(-1);
+    assert.deepEqual(line, [`install-sh: could not verify the latest stable release: ${expected}`]);
+  }
+  assert.doesNotMatch(JSON.stringify(logged), /secret/);
 });
 
 test("handler fails closed with a short cache when verification fails", async (t) => {

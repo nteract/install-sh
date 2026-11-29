@@ -52,8 +52,8 @@ export function sumsFor(entries) {
 
 /**
  * A fetch that serves one fake release: the `releases/latest` redirect to
- * `tag`, plus the files in `assets` (a body, or a function returning a
- * Response). Records every URL it is asked for.
+ * `tag`, plus the files in `assets` (a body, or a function of the fetch
+ * init returning a Response). Records every URL it is asked for.
  */
 export function fakeReleaseFetch({ tag = TAG, assets, latestLocation, latestStatus = 302 }) {
   const requests = [];
@@ -69,7 +69,7 @@ export function fakeReleaseFetch({ tag = TAG, assets, latestLocation, latestStat
     const prefix = `${base}/download/${tag}/`;
     if (url.startsWith(prefix) && Object.hasOwn(assets, url.slice(prefix.length))) {
       const asset = assets[url.slice(prefix.length)];
-      return typeof asset === "function" ? asset() : new Response(asset, { status: 200 });
+      return typeof asset === "function" ? asset(init) : new Response(asset, { status: 200 });
     }
     return new Response("Not Found", { status: 404 });
   };

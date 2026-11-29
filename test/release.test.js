@@ -170,7 +170,8 @@ test("latest redirect must name a stable tag on the nteract repo", async () => {
   for (const [location, message] of [
     [`${base}/v2.11.0-nightly.202611261702/SHA256SUMS`, /not a stable tag/],
     [`${base}/v2.11.0-stable.202611261702%22%3Bid/SHA256SUMS`, /not a stable tag/],
-    [`${base}/v2.11.0-stable.202611261702/x/SHA256SUMS`, /not a stable tag/],
+    [`${base}/v2.11.0-stable.202611261702/x/SHA256SUMS`, /unexpected latest release redirect/],
+    [`http://github.com/nteract/nteract/releases/download/${TAG}/SHA256SUMS`, /unexpected latest release redirect/],
     [`https://evil.example/nteract/nteract/releases/download/${TAG}/SHA256SUMS`, /unexpected latest release redirect/],
     [`${base}/${TAG}/install-linux-release`, /unexpected latest release redirect/],
   ]) {
@@ -232,15 +233,76 @@ test("latest lookup accepts only real redirect statuses", async () => {
   }
 });
 
-test("redirect errors leave out the query string", async () => {
+test("redirect errors never quote a query string", async () => {
+  const base = "https://github.com/nteract/nteract/releases/download";
+  for (const [location, message] of [
+    [`${base}/${TAG}/SHA256SUMS?token=secret/SHA256SUMS`, /has a query string or fragment/],
+    [`${base}/${TAG}/SHA256SUMS#secret`, /has a query string or fragment/],
+    ["https://objects.example/nteract/SHA256SUMS?X-Amz-Signature=secret", /has a query string or fragment/],
+    ["http://[secret", /is not a valid URL/],
+  ]) {
+    const { fetch } = fakeReleaseFetch({ assets: {}, latestLocation: location });
+    await assert.rejects(resolveLatestStableTag({ fetch }), (err) => {
+      assert.ok(err instanceof ReleaseError, location);
+      assert.match(err.message, message, location);
+      assert.doesNotMatch(err.message, /secret/, location);
+      return true;
+    });
+  }
+});
+
+test("a failed download cancels its body and aborts the other one", async () => {
+  let notFoundCancelled = false;
+  let sumsAborted = false;
+  const notFound = () => new Response(new ReadableStream({
+    cancel() {
+      notFoundCancelled = true;
+    },
+  }), { status: 404 });
+  // A SHA256SUMS that never ends unless its request is aborted.
+  const slowSums = (init) => new Response(new ReadableStream({
+    start(controller) {
+      init.signal.addEventListener("abort", () => {
+        sumsAborted = true;
+        controller.error(init.signal.reason);
+      });
+    },
+  }), { status: 200 });
+  const key = makeKey();
   const { fetch } = fakeReleaseFetch({
-    assets: {},
-    latestLocation: "https://objects.example/nteract/SHA256SUMS?X-Amz-Signature=secret#frag",
+    assets: { SHA256SUMS: slowSums, "SHA256SUMS.minisig": notFound },
   });
-  await assert.rejects(resolveLatestStableTag({ fetch }), (err) => {
-    assert.match(err.message, /unexpected latest release redirect: https:\/\/objects\.example\/nteract\/SHA256SUMS$/);
-    return true;
+
+  await assert.rejects(
+    resolveVerifiedInstaller({ fetch, publicKey: key.publicKeyText }),
+    /SHA256SUMS\.minisig returned HTTP 404/,
+  );
+  assert.equal(notFoundCancelled, true);
+  assert.equal(sumsAborted, true);
+});
+
+test("Content-Length only gates unencoded bodies; the decoded size is the limit", async () => {
+  const key = makeKey();
+  const signature = minisign(SUMS, key);
+  // An encoded length over the limit with a decoded body under it passes.
+  const gzipped = () => new Response(signature, {
+    status: 200,
+    headers: { "content-encoding": "gzip", "content-length": "5000" },
   });
+  const ok = fakeReleaseFetch({ assets: { SHA256SUMS: SUMS, "SHA256SUMS.minisig": gzipped } });
+  const release = await resolveVerifiedInstaller({ fetch: ok.fetch, publicKey: key.publicKeyText });
+  assert.equal(release.sha256, sha256(INSTALLER));
+
+  // A decoded body over the limit fails whatever the header says.
+  const big = () => new Response("x".repeat(4097), {
+    status: 200,
+    headers: { "content-encoding": "gzip", "content-length": "100" },
+  });
+  const tooBig = fakeReleaseFetch({ assets: { SHA256SUMS: SUMS, "SHA256SUMS.minisig": big } });
+  await assert.rejects(
+    resolveVerifiedInstaller({ fetch: tooBig.fetch, publicKey: key.publicKeyText }),
+    /SHA256SUMS\.minisig is larger than 4096 bytes/,
+  );
 });
 
 test("an endless chunked SHA256SUMS stops at the size limit", async () => {
