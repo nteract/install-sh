@@ -4,8 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test",
-    "lint": "node --check api/index.js && node --check lib/script.js"
+    "test": "node --test 'test/*.test.js'",
+    "lint": "node --check api/index.js && node --check lib/script.js && node --check lib/release.js && node --check lib/minisign.js",
+    "test:live": "NTERACT_LIVE_TESTS=1 node --test 'test/*.test.js'"
   },
   "engines": {
     "node": ">=22"
